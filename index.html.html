@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Voice Recorder</title>
+<style>
+:root{--navy:#04203d;--blue:#245a88;--ink:#162e45;--muted:#60758b;--line:#dae4ee;--bg:#f4f7fb;--green:#21856b}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}header{background:var(--navy);color:#fff;padding:24px 20px}header small{color:#bbd0e3}header h1{margin:5px 0 0;font-size:27px}main{max-width:560px;margin:auto;padding:22px 16px}article{background:white;border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 6px 22px #04203d0a}h2{font-size:20px;margin:0 0 6px}p{color:var(--muted);margin:6px 0}button,a.action{font:inherit;display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:10px;background:var(--navy);color:white;padding:13px 16px;font-weight:700;min-height:46px;cursor:pointer;text-decoration:none}button.secondary,a.action{background:#e8f0f7;color:var(--navy)}button:disabled{opacity:.45;cursor:default}button:focus-visible,a:focus-visible{outline:3px solid #88b6e0;outline-offset:3px}.center{text-align:center;display:grid;justify-items:center;gap:12px}.disc{display:grid;place-items:center;border-radius:50%;width:84px;height:84px;background:#e8f0f7;color:var(--navy);margin:12px auto}.disc.recording{background:#fce7e7;color:#ad2c32}.disc svg{width:38px;height:38px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round}.clock{font-size:42px;line-height:1;letter-spacing:-2px;font-variant-numeric:tabular-nums;font-weight:750}.buttons{display:flex;justify-content:center;gap:10px;flex-wrap:wrap;width:100%}.status{background:#eaf3fb;border-radius:12px;padding:12px 14px;font-size:14px;color:#375c7b;margin-bottom:14px}.status.error{background:#fff0ef;color:#a13135}.status.success{background:#e3f3eb;color:#166c54}.preview{width:100%;padding:14px;background:#f4f7fa;border:1px solid var(--line);border-radius:12px;text-align:left}.preview audio{width:100%;margin:8px 0 5px}small{font-size:12px;color:var(--muted)}.hidden{display:none!important}.foot{text-align:center;margin-top:15px;font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<header><small>Speaking practice</small><h1>Voice Recorder</h1></header>
+<main>
+ <div id="status" class="status" role="status" aria-live="polite">Checking connection…</div>
+ <article class="center">
+  <h2>Record your answer</h2><p>Speak clearly. Listen before sending.</p>
+  <div class="disc" id="disc"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></svg></div>
+  <div id="clock" class="clock">00:00</div>
+  <small>90-second recording limit · 3 MB maximum</small>
+  <div class="buttons"><button id="record" disabled>Start recording</button><button id="stop" class="secondary hidden">Stop recording</button></div>
+  <div id="preview" class="preview hidden"><strong>Preview</strong><audio id="player" controls preload="metadata"></audio><small id="size"></small></div>
+  <div class="buttons"><button id="send" class="hidden">Submit recording</button><button id="retry" class="secondary hidden">Record again</button><a id="download" class="action hidden" download="recording.webm">Download backup</a></div>
+  <button id="close" class="secondary hidden">Return to learning hub</button>
+ </article>
+ <p class="foot">Audio remains in this tab until you submit it to the originating learning hub. This page does not store or upload it to a hosting server.</p>
+</main>
+<script>
+'use strict';
+const LIMIT=3*1024*1024,MAX_MS=90000,$=id=>document.getElementById(id);
+const args=new URLSearchParams(location.hash.slice(1));
+const parentOrigin=args.get('origin')||'',nonce=args.get('nonce')||'';
+const parentWindow=window.opener;
+function validParent(origin){
+ try{const u=new URL(origin);return u.protocol==='https:'&&u.origin===origin&&(u.hostname==='script.google.com'||u.hostname==='script.googleusercontent.com'||/^[a-z0-9-]+-script\.googleusercontent\.com$/.test(u.hostname));}catch(_){return false;}
+}
+const paired=!!parentWindow&&validParent(parentOrigin)&&/^[a-f0-9]{32}$/.test(nonce);
+let connected=false,blob=null,url=null,stream=null,rec=null,timer=null,clockTimer=null,start=0,recording=false,requesting=false,sending=false,done=false,handshakeTimer=null,ackTimer=null;
+function state(text,kind=''){const el=$('status');el.textContent=text;el.className='status'+(kind?' '+kind:'');}
+function toggle(id,visible){$(id).classList.toggle('hidden',!visible)}
+function refresh(){
+ $('record').disabled=requesting||recording||sending||done;
+ toggle('record',!recording&&!blob&&!done);toggle('stop',recording);$('stop').disabled=!recording;
+ toggle('preview',!!blob);toggle('retry',!!blob&&!recording&&!done);$('retry').disabled=sending||requesting;
+ toggle('send',!!blob&&connected&&!done);$('send').disabled=sending||!connected;
+ $('send').textContent=sending?'Saving to learning hub…':'Submit recording';
+ toggle('download',!!blob&&!done&&(!connected||!sending));toggle('close',done);
+ $('disc').classList.toggle('recording',recording);
+}
+function transmit(type,extra={},transfer=[]){
+ if(!paired)throw new Error('No valid learning hub connection.');
+ parentWindow.postMessage({channel:'ks-voice-v1',type,nonce,...extra},parentOrigin,transfer);
+}
+function handshake(){
+ if(!paired){state('Standalone test mode. You can test your microphone and preview audio, but submissions require opening this page from the learning hub.');refresh();return;}
+ state('Connecting to the learning hub…');
+ let tries=0;
+ const ping=()=>{if(connected){clearInterval(handshakeTimer);return;}try{transmit('ready')}catch(_){}if(++tries>=12){clearInterval(handshakeTimer);if(!connected)state('Connection unavailable. Record a test clip or use the backup download. Return to the learning hub to retry.','error');}};
+ ping();handshakeTimer=setInterval(ping,700);refresh();
+}
+window.addEventListener('message',e=>{
+ if(!paired||e.source!==parentWindow||e.origin!==parentOrigin||!e.data||e.data.channel!=='ks-voice-v1'||e.data.nonce!==nonce)return;
+ const msg=e.data;
+ if(msg.type==='init'){connected=true;clearInterval(handshakeTimer);if(!sending&&!done)state('Connected to the learning hub. Ready to record.');refresh();}
+ if(msg.type==='saving'&&sending){clearTimeout(ackTimer);ackTimer=setTimeout(handleTimeout,60000);state('Audio received. Saving privately…');refresh();}
+ if(msg.type==='saved'&&sending){clearTimeout(ackTimer);sending=false;done=true;state('Recording saved successfully. You can return to the learning hub.','success');refresh();}
+ if(msg.type==='error'&&sending){clearTimeout(ackTimer);sending=false;state(String(msg.message||'Submission failed. Try again.'),'error');refresh();}
+});
+function handleTimeout(){sending=false;state('No confirmation received. Check the learning hub. You may retry the same submission or download a backup.','error');refresh();}
+function cleanupStream(){if(timer)clearTimeout(timer);if(clockTimer)clearInterval(clockTimer);timer=null;clockTimer=null;if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}}
+function clearClip(){if(url)URL.revokeObjectURL(url);url=null;blob=null;$('player').removeAttribute('src');$('player').load();$('clock').textContent='00:00';refresh();}
+function updateClock(){const sec=Math.min(90,Math.floor((Date.now()-start)/1000));$('clock').textContent=String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0')}
+function stopRecording(){if(rec&&rec.state!=='inactive')try{rec.stop()}catch(_){}cleanupStream();}
+$('record').addEventListener('click',async()=>{
+ if(requesting||recording||sending||done)return;
+ if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==='undefined'){state('Microphone recording is not supported in this browser. Try Chrome or Safari, or use the backup upload in the learning hub.','error');return;}
+ requesting=true;refresh();state('Waiting for microphone permission…');
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({audio:true});
+  const preferred=['audio/webm;codecs=opus','audio/mp4','audio/ogg;codecs=opus'].find(m=>MediaRecorder.isTypeSupported?.(m));
+  rec=preferred?new MediaRecorder(stream,{mimeType:preferred}):new MediaRecorder(stream);
+  const chunks=[];
+  rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+  rec.onstop=()=>{cleanupStream();recording=false;const next=new Blob(chunks,{type:rec.mimeType||chunks[0]?.type||'audio/webm'});if(!next.size||next.size>LIMIT){state('Recording is empty or exceeds 3 MB. Try a shorter recording.','error');refresh();return;}blob=next;url=URL.createObjectURL(blob);$('player').src=url;$('size').textContent=Math.round(blob.size/1024)+' KB';$('download').href=url;$('download').download='recording.'+(blob.type.includes('mp4')?'m4a':blob.type.includes('ogg')?'ogg':'webm');state(connected?'Listen to your recording, then submit.':'Recording ready. Connection unavailable; use download backup if needed.');refresh();};
+  rec.onerror=()=>{stopRecording();recording=false;state('Recording failed. Please try again.','error');refresh();};
+  rec.start();recording=true;start=Date.now();updateClock();timer=setTimeout(stopRecording,MAX_MS);clockTimer=setInterval(updateClock,250);state('Recording…'); 
+ }catch(err){cleanupStream();recording=false;state('Microphone permission denied or unavailable. Allow microphone access in your browser and try again.','error');}
+ finally{requesting=false;refresh();}
+});
+$('stop').addEventListener('click',stopRecording);
+$('retry').addEventListener('click',()=>{if(!sending&&!done){clearClip();state(connected?'Ready to record again.':'Standalone test mode.');refresh();}});
+$('send').addEventListener('click',async()=>{
+ if(!blob||!connected||sending||done)return;
+ sending=true;state('Sending audio to the learning hub…');refresh();
+ try{const data=await blob.arrayBuffer();transmit('audio',{buffer:data,mime:blob.type},[data]);ackTimer=setTimeout(handleTimeout,60000);}
+ catch(err){sending=false;state('Could not send audio. Retry or download a backup.','error');refresh();}
+});
+$('close').addEventListener('click',()=>{window.close();state('Recording saved. If this tab stays open, return to the learning hub tab.','success');});
+window.addEventListener('pagehide',()=>{cleanupStream();if(url)URL.revokeObjectURL(url);});
+handshake();
+</script>
+</body>
+</html>
